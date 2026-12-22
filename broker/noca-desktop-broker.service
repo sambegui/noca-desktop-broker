@@ -1,0 +1,44 @@
+# Reference systemd unit for noca-desktop-broker (non-NixOS hosts).
+# On NixOS, declare `systemd.services.noca-desktop-broker` in the flake instead of
+# copying this file: /etc/systemd/system is a read-only store link, and the NixOS
+# unit provides ${pkgs.python3}/bin/python3, StateDirectory=, and a static user.
+# Install EnvironmentFile at /etc/noca-desktop-broker/broker.env (mode 0600).
+# For secret isolation use LoadCredential= instead of paths in broker.env:
+#   LoadCredential=ca.pem:/etc/noca-desktop-broker/certs/ca.pem
+#   LoadCredential=computer.token:/etc/noca-desktop-broker/certs/computer-observe.token
+#   LoadCredential=browser.token:/etc/noca-desktop-broker/certs/browser.token
+
+[Unit]
+Description=NOCA Co-Pilot Desktop Host-Side MCP Broker
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=noca-desktop-broker
+StateDirectoryMode=0700
+EnvironmentFile=/etc/noca-desktop-broker/broker.env
+ExecStart=/usr/bin/env python3 /opt/noca-desktop-broker/server.py
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ReadOnlyPaths=/etc/noca-desktop-broker /opt/noca-desktop-broker
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

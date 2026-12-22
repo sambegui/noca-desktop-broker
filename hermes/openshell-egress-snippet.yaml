@@ -1,0 +1,34 @@
+# Minimal OpenShell network policy addition for a Hermes cell.
+# Allows egress ONLY to the host-side noca-desktop-broker MCP endpoint (:18782).
+# Deliberately does NOT allow direct access to guest VM ports
+# (:8000, :8001, :8002, :22, :5901, :6080).
+#
+# OpenShell matches the resolved executable, not a symlink. Resolve the paths
+# inside each cell and re-resolve after every Hermes image upgrade, for example:
+#   openshell -g <realm> sandbox exec -n <cell> --no-tty -- \
+#     /bin/sh -c 'readlink -f /opt/hermes/.venv/bin/python3; readlink -f /opt/hermes/.venv/bin/hermes'
+#
+# Preferred pattern: carry these endpoints and binaries inside a realm-scoped
+# OpenShell provider profile (with credential NOCA_DESKTOP_BROKER_TOKEN) so
+# `sandbox provider attach` handles both policy and placeholder injection together,
+# rather than writing literal tokens to cell .env.
+#
+# Alternative direct policy update (literal .env token only):
+#   openshell -g <realm> policy update <cell> \
+#     --add-endpoint <DESKTOP_TAILNET_ADDRESS>:18782:read-write:rest:enforce \
+#     --binary <RESOLVED_PYTHON_BINARY> \
+#     --binary <RESOLVED_HERMES_BINARY> \
+#     --rule-name noca_desktop_broker --dry-run
+
+network_policies:
+  noca_desktop_broker:
+    name: noca_desktop_broker
+    endpoints:
+      - host: "<DESKTOP_TAILNET_ADDRESS>"
+        port: 18782
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: "<RESOLVED_PYTHON_BINARY>"
+      - path: "<RESOLVED_HERMES_BINARY>"

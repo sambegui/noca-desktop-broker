@@ -1,0 +1,30 @@
+# Install inside the Ubuntu 24.04 guest as /etc/systemd/system/noca-controllers.service
+# Launches NVIDIA/NOCA v0.0.1 standalone controllers against the X11 session on :1.
+# Reads /etc/noca-controllers/env (mode 0600, owned by agentdesk).
+# The shell logic lives in /opt/noca-controllers/run-noca-controllers.sh so
+# systemd does not mangle $ / ${VAR} / backslash escapes in an inline ExecStart.
+#
+# By default starts ONLY computer_controller (:8000, using computer-tokens) and
+# browser_controller (:8001, using browser-token + persistent native Chromium/Chrome).
+# Set ENABLE_TERMINAL_CONTROLLER=1 (and provide /etc/noca-controllers/terminal-token)
+# only when terminal_controller (:8002) is explicitly authorized.
+
+[Unit]
+Description=NOCA v0.0.1 Standalone Controllers (computer :8000, browser :8001)
+After=network-online.target noca-xvnc.service
+Requires=noca-xvnc.service
+
+[Service]
+Type=simple
+User=agentdesk
+Group=agentdesk
+EnvironmentFile=/etc/noca-controllers/env
+WorkingDirectory=/opt/noca-controllers
+ExecStartPre=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -S /tmp/.X11-unix/X1 ] && exit 0; sleep 1; done; exit 1'
+ExecStart=/opt/noca-controllers/run-noca-controllers.sh
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

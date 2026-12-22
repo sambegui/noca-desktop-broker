@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Open a nano editor window inside the guest desktop for a named cell.
+# Usage: noca-editor <cell-name|all> [WIDTHxHEIGHT+X+Y]
+NAME="${1:?usage: noca-editor <name>|all [geometry]}"
+if [[ ! "$NAME" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  echo "name must match ^[A-Za-z0-9_-]+$" >&2
+  exit 2
+fi
+if [[ "$NAME" == "all" ]]; then
+  "$0" cell-a
+  "$0" cell-b
+  exit 0
+fi
+
+case "$NAME" in
+  cell-a) DEFAULT_GEOM="80x18+80+120" ;;
+  cell-b) DEFAULT_GEOM="80x18+980+540" ;;
+  *) DEFAULT_GEOM="80x18+200+300" ;;
+esac
+GEOM="${2:-$DEFAULT_GEOM}"
+if [[ ! "$GEOM" =~ ^[0-9]+x[0-9]+\+[-0-9]+\+[-0-9]+$ ]]; then
+  echo "invalid geometry: $GEOM" >&2
+  exit 2
+fi
+
+VM_HOST="${NOCA_VM_HOST:-192.168.123.50}"
+VM_USER="${NOCA_VM_USER:-agentdesk}"
+SSH_KEY="${NOCA_VM_SSH_KEY:-$HOME/.ssh/noca-desk-01}"
+KNOWN_HOSTS="${NOCA_VM_KNOWN_HOSTS:-$HOME/.ssh/noca-desk-01-known_hosts}"
+
+TITLE="NOCA-EDITOR-${NAME^^}"
+FILE="/home/${VM_USER}/typed-${NAME}.txt"
+SSH_OPTS=(-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -i "$SSH_KEY")
+[[ -f "$KNOWN_HOSTS" ]] && SSH_OPTS+=(-o "UserKnownHostsFile=$KNOWN_HOSTS")
+
+ssh "${SSH_OPTS[@]}" "${VM_USER}@${VM_HOST}" \
+  "export DISPLAY=:1 XAUTHORITY=/home/${VM_USER}/.Xauthority; : > '$FILE'; setsid -f xterm -geometry '$GEOM' -T '$TITLE' -e nano '$FILE' >/dev/null 2>&1"
+
+printf 'opened %s at %s\nfile: %s\n' "$TITLE" "$GEOM" "$FILE"

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Open a visible xfce4-terminal marker window on the guest desktop.
+# Environment overrides: NOCA_VM_HOST, NOCA_VM_USER, NOCA_VM_SSH_KEY,
+# NOCA_VM_KNOWN_HOSTS.
+VM_HOST="${NOCA_VM_HOST:-192.168.123.50}"
+VM_USER="${NOCA_VM_USER:-agentdesk}"
+SSH_KEY="${NOCA_VM_SSH_KEY:-$HOME/.ssh/noca-desk-01}"
+KNOWN_HOSTS="${NOCA_VM_KNOWN_HOSTS:-$HOME/.ssh/noca-desk-01-known_hosts}"
+
+MARK="${1:-NOCA-MARK-$(openssl rand -hex 4)}"
+if [[ ! "$MARK" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+  echo "marker must match ^[A-Za-z0-9._:-]+$" >&2
+  exit 2
+fi
+
+SSH_OPTS=(-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -i "$SSH_KEY")
+[[ -f "$KNOWN_HOSTS" ]] && SSH_OPTS+=(-o "UserKnownHostsFile=$KNOWN_HOSTS")
+
+ssh "${SSH_OPTS[@]}" "${VM_USER}@${VM_HOST}" \
+  "export DISPLAY=:1 XAUTHORITY=/home/${VM_USER}/.Xauthority; setsid -f xfce4-terminal --geometry=100x12+80+760 --title=NOCA-MARKER -x bash -c 'echo \"$MARK\"; sleep 3600' >/dev/null 2>&1"
+
+printf '%s\n' "$MARK"

@@ -1,0 +1,106 @@
+#cloud-config
+# Disposable Ubuntu 24.04 X11 (Xfce) Guest for NOCA v0.0.1 Standalone Controllers.
+# IMPORTANT: Replace REPLACE_WITH_YOUR_SSH_PUBLIC_KEY before running create-vm.sh.
+
+hostname: noca-desk-01
+manage_etc_hosts: true
+
+users:
+  - name: agentdesk
+    gecos: NOCA Co-Pilot Desktop User
+    shell: /bin/bash
+    groups: [adm, audio, video, plugdev, sudo]
+    lock_passwd: true
+    # Bootstrap-only: install Google Chrome / noca-host-setup.sh, then remove
+    # /etc/sudoers.d/90-cloud-init-users BEFORE taking the golden snapshot so a
+    # browser/agent compromise inside the guest cannot escalate to guest root.
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    ssh_authorized_keys:
+      - REPLACE_WITH_YOUR_SSH_PUBLIC_KEY
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - xfce4
+  - xfce4-terminal
+  - dbus-x11
+  - at-spi2-core
+  - python3-gi
+  - gir1.2-atspi-2.0
+  - tigervnc-standalone-server
+  - tigervnc-common
+  - novnc
+  - websockify
+  - x11-xserver-utils
+  - xdotool
+  - xclip
+  - curl
+  - jq
+  - openssl
+  - ca-certificates
+  - gnupg
+  - ufw
+  - openssh-server
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/00-noca-hardening.conf
+    permissions: "0644"
+    content: |
+      PasswordAuthentication no
+      PermitRootLogin no
+      KbdInteractiveAuthentication no
+
+  - path: /etc/profile.d/noca-a11y.sh
+    permissions: "0644"
+    content: |
+      export GTK_MODULES="gail:atk-bridge"
+      export QT_ACCESSIBILITY=1
+      export ACCESSIBILITY_ENABLED=1
+      export GNOME_ACCESSIBILITY=1
+
+  - path: /home/agentdesk/.vnc/xstartup
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      unset SESSION_MANAGER
+      unset DBUS_SESSION_BUS_ADDRESS
+      export GTK_MODULES="gail:atk-bridge"
+      export QT_ACCESSIBILITY=1
+      export ACCESSIBILITY_ENABLED=1
+      export GNOME_ACCESSIBILITY=1
+      xset s off -dpms 2>/dev/null || true
+      exec dbus-launch --exit-with-session startxfce4
+
+  - path: /home/agentdesk/.config/autostart/disable-blanking.desktop
+    permissions: "0644"
+    content: |
+      [Desktop Entry]
+      Type=Application
+      Name=Disable Screen Blanking
+      Exec=/bin/sh -c "xset s off; xset -dpms; xset s noblank"
+      Hidden=false
+      NoDisplay=false
+      X-GNOME-Autostart-enabled=true
+
+runcmd:
+  - mkdir -p /home/agentdesk/.vnc /home/agentdesk/.config/autostart /etc/noca-controllers /opt/noca-controllers
+  - chown -R agentdesk:agentdesk /home/agentdesk/.vnc /home/agentdesk/.config /etc/noca-controllers /opt/noca-controllers
+  - chmod 700 /etc/noca-controllers
+  # Install native Google Chrome (.deb from Google's signed apt repo) so browser_controller
+  # avoids Ubuntu's snap Chromium (snap-confine conflicts with systemd NoNewPrivileges=yes).
+  - curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
+  - echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list
+  - apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y google-chrome-stable
+  # Harden SSH: key auth only by default (drop-in sorts before 50-cloud-init.conf)
+  - sshd -t
+  - systemctl restart ssh
+  # Firewall: allow SSH + NOCA computer/browser ONLY from host gateway 192.168.123.1
+  # (noca-isolated subnet). Do not open :8002 unless terminal_controller is enabled.
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow from 192.168.123.1 to any port 22 proto tcp
+  - ufw allow from 192.168.123.1 to any port 8000 proto tcp
+  - ufw allow from 192.168.123.1 to any port 8001 proto tcp
+  - ufw --force enable
+  - loginctl enable-linger agentdesk

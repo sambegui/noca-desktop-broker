@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+AUDIT="${NOCA_AUDIT_LOG:-/var/lib/noca-desktop-broker/audit.jsonl}"
+if [[ "${1:-}" == "-f" ]]; then
+  exec sudo tail -n 50 -f "$AUDIT"
+fi
+lines="${1:-40}"
+if [[ ! "$lines" =~ ^[0-9]+$ ]]; then
+  echo "usage: noca-audit [lines|-f]" >&2
+  exit 2
+fi
+sudo tail -n "$lines" "$AUDIT"

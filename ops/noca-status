@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -u
+
+BROKER_URL="${NOCA_BROKER_URL:-http://127.0.0.1:18782}"
+VM_NAME="${NOCA_VM_NAME:-noca-desk-01}"
+NET_NAME="${NOCA_NET_NAME:-noca-isolated}"
+ENV_FILE="${NOCA_BROKER_ENV_FILE:-/etc/noca-desktop-broker/broker.env}"
+NOVNC_URL="${NOCA_NOVNC_URL:-http://127.0.0.1:16080/vnc.html}"
+PASS_FILE="${NOCA_VNC_PASSWORD_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/noca-desktop/novnc-password}"
+
+line() { printf '%-16s %s\n' "$1" "$2"; }
+
+line "broker" "$(systemctl is-active noca-desktop-broker.service 2>/dev/null || true)"
+line "isolation" "$(systemctl is-active noca-vm-isolation.service 2>/dev/null || true)"
+line "novnc-tunnel" "$(systemctl is-active noca-novnc-tunnel.service 2>/dev/null || true)"
+line "healthz" "$(curl -fsS --max-time 3 "$BROKER_URL/healthz" 2>/dev/null || true)"
+line "vm" "$(virsh --connect qemu:///system domstate "$VM_NAME" 2>/dev/null || true)"
+line "network" "$(virsh --connect qemu:///system net-info "$NET_NAME" 2>/dev/null | awk -F: '/^Active|^Autostart/{gsub(/ /,"",$1); gsub(/ /,"",$2); printf "%s=%s ",$1,$2}')"
+if sudo -n true 2>/dev/null; then
+  line "mode" "$(sudo -n awk -F= '/^BROKER_ALLOW_MUTATIONS=|^BROKER_ENABLE_TERMINAL=/{printf "%s=%s ",$1,$2}' "$ENV_FILE" 2>/dev/null)"
+else
+  line "mode" "(sudo timestamp absent; run: noca-mutations status)"
+fi
+line "noVNC" "$NOVNC_URL"
+line "password file" "$PASS_FILE"

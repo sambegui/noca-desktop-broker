@@ -1,0 +1,40 @@
+# Add under `mcp_servers:` in a cell's Hermes config.yaml.
+# Verified against Hermes Agent v1.0.3 live behavior (10 tools discovered/registered)
+# and local Hermes source (`hermes_cli/mcp_config.py`, `tools/mcp_tool_common.py`,
+# `tools/mcp_tool_registration.py`, `tools/mcp_tool_handlers.py`).
+#
+# Notes:
+# - NOCA_DESKTOP_BROKER_TOKEN is per cell; enroll it as an OpenShell provider
+#   credential so Hermes resolves ${NOCA_DESKTOP_BROKER_TOKEN} from process env at
+#   gateway spawn (never commit or paste literal tokens, and never leave stale
+#   openshell:resolve:env:v<old>_ lines in /sandbox/.hermes/.env).
+# - Replace <DESKTOP_TAILNET_ADDRESS> with the host's tailnet IP or DNS name.
+# - `trust: untrusted` in Hermes v1.0.3 requires approval for non-read-only tool
+#   calls (by discovery-time readOnlyHint); tools annotated readOnlyHint=true run
+#   ungated. The broker marks desktop_health/list/screenshot/a11y_* read-only,
+#   desktop_browser/act/terminal_exec read-write. Pair with BROKER_ALLOW_MUTATIONS=0
+#   for autonomous or multi-user cells.
+# - Multiple cells can share one VM through the broker's exclusive desktop lease
+#   (90s idle TTL, or explicit `desktop_release`); a second cell gets `lease_busy`
+#   until the first releases or its lease expires.
+# - timeout: 140 exceeds the broker's max desktop_act deadline_ms (120s) plus
+#   HTTP overhead so a long action batch is not cut off client-side.
+
+mcp_servers:
+  noca_desktop:
+    url: "http://<DESKTOP_TAILNET_ADDRESS>:18782/mcp"
+    headers:
+      Authorization: "Bearer ${NOCA_DESKTOP_BROKER_TOKEN}"
+    # Longer than broker desktop_act deadline (up to 120s) + HTTP margin.
+    timeout: 140
+    # Optional per-cell restrictions (Hermes v1.0.3):
+    # trust: untrusted
+    # tools:
+    #   include:
+    #     - desktop_health
+    #     - desktop_list_roots
+    #     - desktop_list_windows
+    #     - desktop_screenshot
+    #     - desktop_a11y_snapshot
+    #     - desktop_a11y_search
+    #     - desktop_release

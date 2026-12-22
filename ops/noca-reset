@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VM="${NOCA_VM_NAME:-noca-desk-01}"
+SNAP="${1:-clean-base}"
+
+virsh --connect qemu:///system snapshot-revert --domain "$VM" --snapshotname "$SNAP" --running
+printf 'Reverted %s to snapshot %s.\n' "$VM" "$SNAP"

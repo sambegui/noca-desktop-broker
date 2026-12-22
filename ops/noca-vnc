@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+URL="${NOCA_NOVNC_URL:-http://127.0.0.1:16080/vnc.html}"
+PASS_FILE="${NOCA_VNC_PASSWORD_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/noca-desktop/novnc-password}"
+
+printf 'noVNC: %s\n' "$URL"
+if [[ -r "$PASS_FILE" ]]; then
+  printf 'password file: %s\n' "$PASS_FILE"
+else
+  printf 'warning: password file missing: %s\n' "$PASS_FILE" >&2
+fi
+
+if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] && command -v xdg-open >/dev/null 2>&1; then
+  nohup xdg-open "$URL" >/dev/null 2>&1 &
+  printf 'Opened in the default browser.\n'
+fi

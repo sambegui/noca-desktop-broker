@@ -1,0 +1,28 @@
+# Install inside the Ubuntu 24.04 guest as /etc/systemd/system/noca-xvnc.service
+# Starts a persistent Xfce X11 desktop on :1 (1920x1080) with TigerVNC bound strictly
+# to 127.0.0.1:5901 (view through noca-novnc.service over an SSH tunnel; the SPICE
+# console does not show this display). Requires /home/agentdesk/.vnc/passwd
+# (0600, generated with `tigervncpasswd -f` from a host-held random password) so
+# an unauthenticated local process cannot drive the VM desktop over the tunnel.
+
+[Unit]
+Description=NOCA Guest X11 Desktop (TigerVNC + Xfce on :1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+User=agentdesk
+Group=agentdesk
+WorkingDirectory=/home/agentdesk
+Environment=HOME=/home/agentdesk
+Environment=USER=agentdesk
+PIDFile=/home/agentdesk/.vnc/%H:1.pid
+ExecStartPre=-/usr/bin/tigervncserver -kill :1
+ExecStart=/usr/bin/tigervncserver :1 -geometry 1920x1080 -depth 24 -localhost yes -SecurityTypes VncAuth -PasswordFile /home/agentdesk/.vnc/passwd
+ExecStop=/usr/bin/tigervncserver -kill :1
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

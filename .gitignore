@@ -1,0 +1,10 @@
+# Secrets and runtime state never belong here.
+*.env
+*.pem
+*.token
+*.jsonl
+service-auth-token
+computer-tokens
+guest-bundle/
+noca-certs/
+__pycache__/

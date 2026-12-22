@@ -1,0 +1,15 @@
+<network>
+  <name>noca-isolated</name>
+  <forward mode='nat'>
+    <nat>
+      <port start='1024' end='65535'/>
+    </nat>
+  </forward>
+  <bridge name='virbr-noca' stp='off' delay='0'/>
+  <ip address='192.168.123.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='192.168.123.50' end='192.168.123.99'/>
+      <host mac='52:54:00:4e:4f:01' name='noca-desk-01' ip='192.168.123.50'/>
+    </dhcp>
+  </ip>
+</network>

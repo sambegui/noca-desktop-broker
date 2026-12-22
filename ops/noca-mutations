@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ENV_FILE="${NOCA_BROKER_ENV_FILE:-/etc/noca-desktop-broker/broker.env}"
+CERT_DIR="${NOCA_CERT_DIR:-/etc/noca-desktop-broker/certs}"
+OBS_TOKEN="$CERT_DIR/computer-observe.token"
+FULL_TOKEN="$CERT_DIR/computer-full.token"
+ENV_BACKUP="${ENV_FILE}.observe"
+OBS_BACKUP="$CERT_DIR/computer-observe.token.observe"
+
+usage() {
+  cat <<'EOF'
+usage: noca-mutations {status|on|off}
+  status  show BROKER_ALLOW_MUTATIONS and BROKER_ENABLE_TERMINAL
+  on      load computer-full.token and set BROKER_ALLOW_MUTATIONS=1 (terminal stays off)
+  off     restore observe-only broker.env and computer-observe.token
+EOF
+}
+
+show_mode() {
+  sudo awk -F= '/^BROKER_ALLOW_MUTATIONS=|^BROKER_ENABLE_TERMINAL=/{print $1"="$2}' "$ENV_FILE"
+}
+
+mode="${1:-status}"
+case "$mode" in
+  status)
+    show_mode
+    ;;
+  on)
+    sudo test -f "$FULL_TOKEN" || { echo "missing $FULL_TOKEN" >&2; exit 1; }
+    if ! sudo test -f "$ENV_BACKUP"; then
+      sudo install -m 600 -o root -g root "$ENV_FILE" "$ENV_BACKUP"
+    fi
+    if ! sudo test -f "$OBS_BACKUP"; then
+      sudo install -m 600 -o root -g root "$OBS_TOKEN" "$OBS_BACKUP"
+    fi
+    sudo sed -i -E 's/^BROKER_ALLOW_MUTATIONS=.*/BROKER_ALLOW_MUTATIONS=1/; s/^BROKER_ENABLE_TERMINAL=.*/BROKER_ENABLE_TERMINAL=0/' "$ENV_FILE"
+    sudo chown root:root "$ENV_FILE"
+    sudo chmod 600 "$ENV_FILE"
+    sudo grep -q '^BROKER_ALLOW_MUTATIONS=1$' "$ENV_FILE"
+    sudo grep -q '^BROKER_ENABLE_TERMINAL=0$' "$ENV_FILE"
+    sudo install -m 600 -o root -g root "$FULL_TOKEN" "$OBS_TOKEN"
+    sudo systemctl restart noca-desktop-broker.service
+    sudo systemctl is-active --quiet noca-desktop-broker.service
+    show_mode
+    ;;
+  off)
+    sudo test -f "$ENV_BACKUP" || { echo "observe backup missing: $ENV_BACKUP" >&2; exit 1; }
+    sudo test -f "$OBS_BACKUP" || { echo "observe token backup missing: $OBS_BACKUP" >&2; exit 1; }
+    sudo install -m 600 -o root -g root "$ENV_BACKUP" "$ENV_FILE"
+    sudo install -m 600 -o root -g root "$OBS_BACKUP" "$OBS_TOKEN"
+    sudo rm -f "$ENV_BACKUP" "$OBS_BACKUP"
+    sudo systemctl restart noca-desktop-broker.service
+    sudo systemctl is-active --quiet noca-desktop-broker.service
+    show_mode
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

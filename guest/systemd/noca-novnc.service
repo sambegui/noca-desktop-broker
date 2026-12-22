@@ -1,0 +1,21 @@
+# Install inside the Ubuntu 24.04 guest as /etc/systemd/system/noca-novnc.service
+# Exposes noVNC strictly on guest loopback 127.0.0.1:6080 (reach via SSH tunnel:
+#   ssh -L 16080:127.0.0.1:6080 agentdesk@<VM_IP>
+# then open http://127.0.0.1:16080/vnc.html on Hyprland workspace 9).
+
+[Unit]
+Description=NOCA Guest Loopback noVNC Bridge (127.0.0.1:6080 -> 127.0.0.1:5901)
+After=noca-xvnc.service
+Requires=noca-xvnc.service
+
+[Service]
+Type=simple
+User=agentdesk
+Group=agentdesk
+ExecStart=/usr/bin/websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5901
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

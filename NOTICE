@@ -1,0 +1,18 @@
+noca-desktop-broker
+Independent downstream reference implementation, KVM provisioning scripts, and
+host-side MCP broker for NVIDIA-Labs Open Computer Agent (NOCA) v0.0.1
+standalone controllers.
+
+Third-party upstream component attribution:
+  NVIDIA-Labs Open Computer Agent (NOCA)
+  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  Licensed under the Apache License, Version 2.0 (https://github.com/NVIDIA/NOCA).
+
+This repository does not redistribute NOCA binaries or source. The controller
+installation script downloads the signed official NVIDIA/NOCA v0.0.1 release
+archive directly from GitHub Releases and verifies both its SHA-256 digest and
+its Ed25519 manifest signature against NVIDIA's published public key
+(`security/service-package-signing-public.pub`).
+"NVIDIA" and "NOCA" remain trademarks/product names of NVIDIA Corporation; this
+repository is not affiliated with, endorsed by, or an official release of
+NVIDIA Corporation.
