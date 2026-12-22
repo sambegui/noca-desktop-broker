@@ -33,6 +33,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import ssl
 import sys
 import threading
@@ -44,12 +45,314 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, HTTPHandler, Proxy
 import uuid
 
 SERVER_NAME = "noca-desktop-broker"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 SUPPORTED_MCP_PROTOCOLS = ("2025-03-26", "2024-11-05")
 DEFAULT_MCP_PROTOCOL = SUPPORTED_MCP_PROTOCOLS[0]
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 12 * 1024 * 1024
 ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+FILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+FILE_TEMP_RE = re.compile(r"^\.noca-upload-[0-9a-f]{32}\.b64$")
+DEFAULT_WORKSPACE_DIR = "/home/agentdesk/work"
+DEFAULT_FILE_MAX_BYTES = 2 * 1024 * 1024
+DEFAULT_FILE_QUOTA_BYTES = 64 * 1024 * 1024
+MAX_FILE_BYTES_LIMIT = ((MAX_REQUEST_BYTES - 64 * 1024) * 3) // 4
+DEFAULT_SNAPSHOT_NAME = "clean-base"
+DEFAULT_IDLE_RESET_TTL_S = 1800
+FILE_TOOLS = frozenset({"desktop_file_upload", "desktop_file_download"})
+CAPABILITY_PACKAGES = (
+    "unzip", "zip", "p7zip-full", "binutils", "sqlite3", "qpdf",
+    "tesseract-ocr", "tesseract-ocr-eng", "tesseract-ocr-spa", "tesseract-ocr-osd",
+    "ocrmypdf", "unpaper", "librsvg2-bin", "libreoffice-writer", "libreoffice-calc",
+    "libreoffice-impress", "libreoffice-draw", "libreoffice-math", "libreoffice-l10n-es",
+    "pandoc", "imagemagick", "ffmpeg", "python3-fitz", "python3-pandas", "python3-numpy",
+    "python3-pil", "python3-docx", "python3-openpyxl", "python3-xlsxwriter", "python3-reportlab",
+    "python3-scipy", "python3-matplotlib", "weasyprint", "pdfgrep", "libimage-exiftool-perl",
+    "mupdf-tools", "img2pdf", "catdoc", "python3-xlrd", "tnef", "wdiff",
+    "zbar-tools", "qrencode", "graphviz", "gnuplot", "sox", "libsox-fmt-all", "mediainfo",
+    "mpv", "evince", "xournalpp", "meld", "mousepad", "ristretto", "flameshot", "scrot",
+    "xvfb", "sqlitebrowser", "git", "rsync", "wget", "ripgrep", "fd-find", "fzf",
+    "bat", "tree", "ncdu", "zstd", "lz4", "unar", "libarchive-tools", "shellcheck", "yt-dlp",
+    "build-essential",     "fonts-noto-color-emoji", "fonts-crosextra-carlito",
+)
+# Keep the interactive capability probe fixed and allowlisted; no client input is interpolated.
+CAPABILITY_PROBE_COMMAND = (
+    "dpkg-query -W -f='${Package}\\t${Version}\\n' "
+    + " ".join(CAPABILITY_PACKAGES)
+    + " 2>/dev/null || true"
+)
+GUEST_FILE_HELPER_CODE = r'''
+import base64, hashlib, json, os, re, stat, sys, time
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+TEMP_RE = re.compile(r"^\.noca-upload-[0-9a-f]{32}\.b64$")
+STAGING_GRACE_S = 600
+
+def emit(ok, **fields):
+    print(json.dumps({"ok": bool(ok), **fields}, separators=(",", ":")))
+    sys.exit(0 if ok else 1)
+
+def fail(code, message="", **fields):
+    emit(False, code=code, message=message, **fields)
+
+def open_root(root, create=False):
+    try:
+        st = os.lstat(root)
+    except FileNotFoundError:
+        if not create:
+            fail("workspace_missing", "workspace directory does not exist")
+        parent = os.path.dirname(root.rstrip("/")) or "/"
+        try:
+            pst = os.lstat(parent)
+        except OSError as exc:
+            fail("workspace_invalid", str(exc))
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+            fail("workspace_invalid", "workspace parent is not a real directory")
+        try:
+            os.mkdir(root, 0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            fail("workspace_invalid", str(exc))
+        st = os.lstat(root)
+    except OSError as exc:
+        fail("workspace_invalid", str(exc))
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        fail("workspace_invalid", "workspace is not a real directory")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(root, flags)
+    except OSError as exc:
+        fail("workspace_invalid", str(exc))
+
+def require_name(name):
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        fail("invalid_filename", "filename must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+def require_temp(name):
+    if not isinstance(name, str) or not TEMP_RE.fullmatch(name):
+        fail("invalid_filename", "invalid staging filename")
+
+def prune_staging(root_fd):
+    now = time.time()
+    for entry in os.listdir(root_fd):
+        if not TEMP_RE.fullmatch(entry):
+            continue
+        try:
+            st = os.stat(entry, dir_fd=root_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and now - st.st_mtime > STAGING_GRACE_S:
+            try:
+                os.unlink(entry, dir_fd=root_fd)
+            except OSError:
+                pass
+
+def usage(root_fd, exclude):
+    total = 0
+    for entry in os.listdir(root_fd):
+        if entry in exclude:
+            continue
+        try:
+            st = os.stat(entry, dir_fd=root_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            total += st.st_size
+    return total
+
+def free_bytes(root_fd):
+    st = os.fstatvfs(root_fd)
+    return st.f_bavail * st.f_frsize
+
+def read_limited(fd, limit):
+    chunks = []
+    remaining = limit + 1
+    while remaining > 0:
+        chunk = os.read(fd, min(65536, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+def upload_preflight(root, name, size, max_bytes, quota, temp_bytes, overwrite):
+    require_name(name)
+    if size < 0 or size > max_bytes:
+        fail("file_too_large", "file exceeds max file size")
+    root_fd = open_root(root, create=True)
+    try:
+        prune_staging(root_fd)
+        try:
+            existing = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
+                fail("target_not_regular", "existing target is not a regular file")
+            if not overwrite:
+                fail("file_exists", "target already exists")
+        used = usage(root_fd, {name})
+        if used + size > quota:
+            fail("quota_exceeded", "workspace quota exceeded", used_bytes=used, quota_bytes=quota)
+        free = free_bytes(root_fd)
+        if free < size + temp_bytes + 16 * 1024 * 1024:
+            fail("disk_full", "insufficient free disk space", free_bytes=free)
+        emit(True, name=name, size=size, used_bytes=used, quota_bytes=quota, free_bytes=free, workspace=root)
+    finally:
+        os.close(root_fd)
+
+def upload_finalize(root, name, temp_name, size, max_bytes, quota, expected_sha, overwrite):
+    require_name(name)
+    require_temp(temp_name)
+    root_fd = open_root(root, create=False)
+    try:
+        try:
+            fd = os.open(temp_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=root_fd)
+        except FileNotFoundError:
+            fail("upload_missing", "staging file not found")
+        except OSError as exc:
+            fail("upload_invalid", str(exc))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                fail("upload_invalid", "staging path is not a regular file")
+            limit = ((max_bytes + 2) // 3) * 4 + 16
+            raw_b64 = read_limited(fd, limit)
+            if len(raw_b64) > limit:
+                fail("file_too_large", "staging file too large")
+        finally:
+            os.close(fd)
+        try:
+            os.unlink(temp_name, dir_fd=root_fd)
+        except OSError:
+            pass
+        try:
+            data = base64.b64decode(raw_b64, validate=True)
+        except Exception:
+            fail("invalid_content", "staging payload is not valid base64")
+        if len(data) > max_bytes:
+            fail("file_too_large", "file exceeds max file size")
+        if len(data) != size:
+            fail("content_mismatch", "decoded size mismatch")
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != expected_sha:
+            fail("content_mismatch", "content sha256 mismatch")
+        try:
+            existing = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
+                fail("target_not_regular", "target is not a regular file")
+            if not overwrite:
+                fail("file_exists", "target already exists")
+        used = usage(root_fd, {name, temp_name})
+        if used + len(data) > quota:
+            fail("quota_exceeded", "workspace quota exceeded", used_bytes=used, quota_bytes=quota)
+        free = free_bytes(root_fd)
+        if free < len(data) + 1024 * 1024:
+            fail("disk_full", "insufficient free disk space", free_bytes=free)
+        out_name = ".noca-out-" + os.urandom(16).hex()
+        out_fd = None
+        try:
+            out_fd = os.open(out_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=root_fd)
+            view = memoryview(data)
+            while view:
+                n = os.write(out_fd, view)
+                view = view[n:]
+            os.fsync(out_fd)
+            os.close(out_fd)
+            out_fd = None
+            os.replace(out_name, name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        except OSError as exc:
+            if out_fd is not None:
+                try:
+                    os.close(out_fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(out_name, dir_fd=root_fd)
+            except OSError:
+                pass
+            fail("write_failed", str(exc))
+        emit(True, name=name, bytes=len(data), sha256=digest, replaced=existing is not None, used_bytes=used + len(data), quota_bytes=quota, workspace=root)
+    finally:
+        os.close(root_fd)
+
+def download(root, name, max_bytes):
+    require_name(name)
+    if max_bytes <= 0:
+        fail("invalid_request", "max_bytes must be positive")
+    root_fd = open_root(root, create=False)
+    try:
+        try:
+            st = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            fail("file_not_found", "file not found")
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            fail("not_regular_file", "target is not a regular file")
+        if st.st_size > max_bytes:
+            fail("file_too_large", "file exceeds max file size")
+        try:
+            fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=root_fd)
+        except OSError as exc:
+            fail("file_not_found" if isinstance(exc, FileNotFoundError) else "not_regular_file", str(exc))
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                fail("not_regular_file", "target is not a regular file")
+            if fst.st_size > max_bytes:
+                fail("file_too_large", "file exceeds max file size")
+            data = read_limited(fd, max_bytes)
+        finally:
+            os.close(fd)
+        if len(data) > max_bytes:
+            fail("file_too_large", "file exceeds max file size")
+        emit(True, name=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest(), content_base64=base64.b64encode(data).decode("ascii"), workspace=root)
+    finally:
+        os.close(root_fd)
+
+def cleanup_temp(root, temp_name):
+    require_temp(temp_name)
+    root_fd = open_root(root, create=False)
+    try:
+        try:
+            os.unlink(temp_name, dir_fd=root_fd)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        emit(True, removed=True)
+    finally:
+        os.close(root_fd)
+
+def main():
+    if len(sys.argv) < 2:
+        fail("invalid_request", "mode required")
+    mode = sys.argv[1]
+    args = sys.argv[2:]
+    try:
+        if mode == "upload_preflight":
+            root, name, size, max_bytes, quota, temp_bytes, overwrite = args
+            upload_preflight(root, name, int(size), int(max_bytes), int(quota), int(temp_bytes), overwrite == "1")
+        elif mode == "upload_finalize":
+            root, name, temp_name, size, max_bytes, quota, expected_sha, overwrite = args
+            upload_finalize(root, name, temp_name, int(size), int(max_bytes), int(quota), expected_sha, overwrite == "1")
+        elif mode == "download":
+            root, name, max_bytes = args
+            download(root, name, int(max_bytes))
+        elif mode == "cleanup_temp":
+            root, temp_name = args
+            cleanup_temp(root, temp_name)
+        else:
+            fail("invalid_request", "unknown mode")
+    except (TypeError, ValueError):
+        fail("invalid_request", "invalid helper arguments")
+
+if __name__ == "__main__":
+    main()
+'''
 
 BROWSER_READ_OPS = {"session_list", "get_current_state", "get_page_content"}
 BROWSER_MUTATION_OPS = {
@@ -73,9 +376,11 @@ SCREEN_TOOLS = frozenset(
         "desktop_act",
         "desktop_browser",
         "desktop_terminal_exec",
+        "desktop_file_upload",
+        "desktop_file_download",
     }
 )
-NON_LEASE_TOOLS = frozenset({"desktop_health", "desktop_release"})
+NON_LEASE_TOOLS = frozenset({"desktop_health", "desktop_capabilities", "desktop_release"})
 ALL_TOOLS = SCREEN_TOOLS | NON_LEASE_TOOLS
 MAX_TRACKED_IDS = 4096
 
@@ -193,13 +498,18 @@ class BrokerConfig:
     audit_log_path: str | None
     allowed_origins: tuple[str, ...]
     lease_ttl_s: float = 90.0
+    workspace_dir: str = DEFAULT_WORKSPACE_DIR
+    file_max_bytes: int = DEFAULT_FILE_MAX_BYTES
+    file_quota_bytes: int = DEFAULT_FILE_QUOTA_BYTES
+    snapshot_name: str = DEFAULT_SNAPSHOT_NAME
+    idle_reset_ttl_s: int = DEFAULT_IDLE_RESET_TTL_S
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "BrokerConfig":
         e = env if env is not None else dict(os.environ)
         computer_url = (e.get("BROKER_COMPUTER_URL") or "").strip().rstrip("/")
         if not computer_url:
-            raise ValueError("BROKER_COMPUTER_URL is required (e.g. https://guest-vm.example.test:8000)")
+            raise ValueError("BROKER_COMPUTER_URL is required (e.g. https://192.168.123.50:8000)")
         browser_url = (e.get("BROKER_BROWSER_URL") or "").strip().rstrip("/") or None
         terminal_url = (e.get("BROKER_TERMINAL_URL") or "").strip().rstrip("/") or None
         allow_insecure_http = _parse_bool(e.get("BROKER_ALLOW_INSECURE_HTTP"), False)
@@ -244,6 +554,31 @@ class BrokerConfig:
         if not (0 < lease_ttl_s <= 3600):
             raise ValueError("BROKER_LEASE_TTL_S must be in (0, 3600]")
 
+        raw_workspace = (e.get("BROKER_WORKSPACE_DIR") or DEFAULT_WORKSPACE_DIR).strip()
+        if not raw_workspace.startswith("/") or "\x00" in raw_workspace or "\n" in raw_workspace:
+            raise ValueError("BROKER_WORKSPACE_DIR must be an absolute non-root path")
+        workspace_parts = [part for part in raw_workspace.split("/") if part]
+        if not workspace_parts or any(part in (".", "..") for part in workspace_parts):
+            raise ValueError("BROKER_WORKSPACE_DIR must be an absolute non-root path without . or .. components")
+        workspace_dir = "/" + "/".join(workspace_parts)
+        try:
+            file_max_bytes = int((e.get("BROKER_FILE_MAX_BYTES") or str(DEFAULT_FILE_MAX_BYTES)).strip())
+            file_quota_bytes = int((e.get("BROKER_FILE_QUOTA_BYTES") or str(DEFAULT_FILE_QUOTA_BYTES)).strip())
+            idle_reset_ttl_s = int((e.get("BROKER_IDLE_RESET_TTL_S") or str(DEFAULT_IDLE_RESET_TTL_S)).strip())
+        except ValueError as exc:
+            raise ValueError("BROKER_FILE_MAX_BYTES, BROKER_FILE_QUOTA_BYTES and BROKER_IDLE_RESET_TTL_S must be integers") from exc
+        if not (1 <= file_max_bytes <= MAX_FILE_BYTES_LIMIT):
+            raise ValueError(f"BROKER_FILE_MAX_BYTES must be in [1, {MAX_FILE_BYTES_LIMIT}]")
+        if not (1 <= file_quota_bytes <= 1024 * 1024 * 1024):
+            raise ValueError("BROKER_FILE_QUOTA_BYTES must be in [1, 1073741824]")
+        if file_max_bytes > file_quota_bytes:
+            raise ValueError("BROKER_FILE_MAX_BYTES must be <= BROKER_FILE_QUOTA_BYTES")
+        if idle_reset_ttl_s < 0:
+            raise ValueError("BROKER_IDLE_RESET_TTL_S must be >= 0")
+        snapshot_name = (e.get("BROKER_SNAPSHOT_NAME") or DEFAULT_SNAPSHOT_NAME).strip()
+        if not snapshot_name:
+            raise ValueError("BROKER_SNAPSHOT_NAME must be non-empty")
+
         return cls(
             bind_host=(e.get("BROKER_BIND_HOST") or "127.0.0.1").strip(),
             bind_port=int((e.get("BROKER_BIND_PORT") or "18782").strip()),
@@ -263,6 +598,11 @@ class BrokerConfig:
             audit_log_path=(e.get("BROKER_AUDIT_LOG") or "").strip() or None,
             allowed_origins=allowed_origins,
             lease_ttl_s=lease_ttl_s,
+            workspace_dir=workspace_dir,
+            file_max_bytes=file_max_bytes,
+            file_quota_bytes=file_quota_bytes,
+            snapshot_name=snapshot_name,
+            idle_reset_ttl_s=idle_reset_ttl_s,
         )
 
     def token_for(self, service: str) -> str:
@@ -471,6 +811,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "annotations": _ro_annotations(),
     },
     {
+        "name": "desktop_capabilities",
+        "description": "Discover the guest's preinstalled baseline tools and safe broker capabilities without taking the desktop lease. Lease-free, read-only, fixed allowlist of package version probes; no client input is executed.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": _ro_annotations(),
+    },
+    {
         "name": "desktop_list_roots",
         "description": "List discovered visual/semantic desktop roots from NOCA computer_controller (GET /accessibility/roots).",
         "inputSchema": {
@@ -611,6 +957,42 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": _rw_annotations(),
+    },
+    {
+        "name": "desktop_file_upload",
+        "description": "Upload a bounded file into the shared guest workspace (/home/agentdesk/work). Requires the desktop lease, terminal controller enabled, and BROKER_ALLOW_MUTATIONS=1. Filename must be a safe basename; content_base64 is decoded in the guest with size, quota, disk-space, symlink and atomic-write checks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+                    "description": "Safe basename inside the guest workspace (no path separators, no leading dot).",
+                },
+                "content_base64": {"type": "string", "description": "Standard base64-encoded file bytes."},
+                "overwrite": {"type": "boolean", "default": False, "description": "Replace an existing regular file when true."},
+            },
+            "required": ["filename", "content_base64"],
+            "additionalProperties": False,
+        },
+        "annotations": _rw_annotations(),
+    },
+    {
+        "name": "desktop_file_download",
+        "description": "Download a bounded regular file from the shared guest workspace (/home/agentdesk/work) as base64. Requires the desktop lease and terminal controller enabled; rejects symlinks, directories, oversize files, and path traversal.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+                    "description": "Safe basename inside the guest workspace.",
+                },
+            },
+            "required": ["filename"],
+            "additionalProperties": False,
+        },
+        "annotations": _ro_annotations(),
     },
     {
         "name": "desktop_release",
@@ -825,19 +1207,32 @@ class BrokerRuntime:
                 409,
             )
 
+    def _require_terminal_enabled(self, tool_name: str) -> None:
+        if not self.config.enable_terminal:
+            raise BrokerError(
+                "terminal_disabled",
+                f"{tool_name} is blocked because BROKER_ENABLE_TERMINAL=0.",
+                403,
+            )
+        if not self.config.terminal_url:
+            raise BrokerError(
+                "terminal_not_configured",
+                f"{tool_name} requires BROKER_TERMINAL_URL to be configured.",
+                503,
+            )
+
     def _precheck_policy(self, name: str, args: dict[str, Any]) -> None:
         if name not in ALL_TOOLS:
             raise BrokerError("unknown_tool", f"Unknown tool: {name}", 404)
         if name == "desktop_act":
             self._require_mutations(name)
         elif name == "desktop_terminal_exec":
-            if not self.config.enable_terminal:
-                raise BrokerError(
-                    "terminal_disabled",
-                    "desktop_terminal_exec is blocked because BROKER_ENABLE_TERMINAL=0.",
-                    403,
-                )
+            self._require_terminal_enabled(name)
             self._require_mutations(name)
+        elif name in FILE_TOOLS:
+            self._require_terminal_enabled(name)
+            if name == "desktop_file_upload":
+                self._require_mutations(name)
         elif name == "desktop_browser":
             op = str(args.get("operation") or "")
             if op not in (BROWSER_READ_OPS | BROWSER_MUTATION_OPS):
@@ -890,6 +1285,31 @@ class BrokerRuntime:
             if not str(args.get("command") or "").strip():
                 raise BrokerError("invalid_request", "command must be non-empty", 400)
             _parse_int(args.get("timeout", 30), "timeout", minimum=1, maximum=120)
+        elif name in FILE_TOOLS:
+            filename = args.get("filename")
+            if not isinstance(filename, str) or not FILE_NAME_RE.fullmatch(filename):
+                raise BrokerError(
+                    "invalid_request",
+                    "filename must be a safe basename matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+                    400,
+                )
+            if name == "desktop_file_upload":
+                content = args.get("content_base64")
+                if not isinstance(content, str):
+                    raise BrokerError("invalid_request", "content_base64 must be a base64 string", 400)
+                try:
+                    raw = base64.b64decode(content, validate=True)
+                except Exception as exc:
+                    raise BrokerError("invalid_request", "content_base64 is not valid base64", 400) from exc
+                if len(raw) > self.config.file_max_bytes:
+                    raise BrokerError(
+                        "file_too_large",
+                        f"File exceeds configured maximum of {self.config.file_max_bytes} bytes",
+                        413,
+                    )
+                overwrite = args.get("overwrite", False)
+                if not isinstance(overwrite, bool):
+                    raise BrokerError("invalid_request", "overwrite must be a boolean", 400)
 
     def _check_ownership(self, name: str, args: dict[str, Any], client_id: str, epoch: int) -> None:
         if name in {"desktop_act", "desktop_a11y_search"}:
@@ -962,10 +1382,27 @@ class BrokerRuntime:
         audit_extra: dict[str, Any] = {}
         if name == "desktop_browser" and isinstance(args.get("operation"), str):
             audit_extra["op"] = args["operation"]
+        if name in FILE_TOOLS:
+            audit_extra["direction"] = "upload" if name == "desktop_file_upload" else "download"
+            filename = args.get("filename")
+            if isinstance(filename, str) and FILE_NAME_RE.fullmatch(filename):
+                audit_extra["filename"] = filename
+            if name == "desktop_file_upload":
+                content = args.get("content_base64")
+                if isinstance(content, str):
+                    try:
+                        raw = base64.b64decode(content, validate=True)
+                    except Exception:
+                        pass
+                    else:
+                        audit_extra["bytes"] = len(raw)
+                        audit_extra["sha256"] = hashlib.sha256(raw).hexdigest()
         try:
             self._precheck_policy(name, args)
             if name == "desktop_health":
                 content = self._tool_health()
+            elif name == "desktop_capabilities":
+                content = self._tool_capabilities()
             elif name == "desktop_release":
                 content = self._tool_release(client_id)
             else:
@@ -977,6 +1414,16 @@ class BrokerRuntime:
                     content = self._dispatch_tool(name, args, client_id=client_id, lease_epoch=epoch)
                 finally:
                     self._release_in_flight(client_id, epoch)
+            if name == "desktop_file_download" and content:
+                try:
+                    meta = json.loads(str(content[0].get("text", "")))
+                except (TypeError, ValueError, KeyError):
+                    meta = None
+                if isinstance(meta, dict):
+                    if isinstance(meta.get("bytes"), int):
+                        audit_extra["bytes"] = meta["bytes"]
+                    if isinstance(meta.get("sha256"), str):
+                        audit_extra["sha256"] = meta["sha256"]
             self.audit.log(
                 {
                     "client": client_id,
@@ -1074,6 +1521,10 @@ class BrokerRuntime:
             return self._tool_browser(args, client_id=client_id, lease_epoch=lease_epoch)
         if name == "desktop_terminal_exec":
             return self._tool_terminal_exec(args)
+        if name == "desktop_file_upload":
+            return self._tool_file_upload(args)
+        if name == "desktop_file_download":
+            return self._tool_file_download(args)
         raise BrokerError("unknown_tool", f"Unknown tool: {name}", 404)
 
     def _tool_health(self) -> list[dict[str, Any]]:
@@ -1105,6 +1556,272 @@ class BrokerRuntime:
                     "error": {"code": exc.code, "message": exc.message},
                 }
         return [{"type": "text", "text": json.dumps(report, indent=2)}]
+
+    def _tool_capabilities(self) -> list[dict[str, Any]]:
+        terminal_configured = bool(self.config.terminal_url)
+        terminal_enabled = self.config.enable_terminal and terminal_configured
+        terminal_report: dict[str, Any] = {
+            "configured": terminal_configured,
+            "enabled": terminal_enabled,
+            "flag_enabled": self.config.enable_terminal,
+            "healthy": False,
+        }
+        baseline: dict[str, Any] = {"probe_ok": False, "packages": {}}
+        if terminal_enabled:
+            try:
+                health = self.client.request_json("terminal", "GET", "/health", timeout=5)
+                terminal_report["healthy"] = True
+                telemetry = health if isinstance(health, dict) else {"raw": health}
+                terminal_report["health"] = telemetry
+            except BrokerError as exc:
+                terminal_report["healthy"] = False
+                terminal_report["error"] = {"code": exc.code, "message": exc.message}
+            try:
+                probe = self.client.request_json(
+                    "terminal",
+                    "POST",
+                    "/command/execute",
+                    json_body={"command": CAPABILITY_PROBE_COMMAND, "timeout": 20},
+                    timeout=30,
+                )
+                if isinstance(probe, dict) and probe.get("success") is True and isinstance(probe.get("output"), str):
+                    packages: dict[str, str] = {}
+                    for line in probe["output"].splitlines():
+                        if "\t" not in line:
+                            continue
+                        pkg, version = line.split("\t", 1)
+                        if pkg in CAPABILITY_PACKAGES:
+                            packages[pkg] = version.strip()
+                    baseline = {"probe_ok": True, "packages": packages}
+                else:
+                    baseline = {
+                        "probe_ok": False,
+                        "packages": {},
+                        "error": {
+                            "code": "probe_failed",
+                            "message": str(probe.get("error") if isinstance(probe, dict) else "malformed capability probe response"),
+                        },
+                    }
+            except BrokerError as exc:
+                baseline = {
+                    "probe_ok": False,
+                    "packages": {},
+                    "error": {"code": exc.code, "message": exc.message},
+                }
+        else:
+            baseline["error"] = {
+                "code": "terminal_disabled" if not self.config.enable_terminal else "terminal_not_configured",
+                "message": (
+                    "Terminal controller is disabled; baseline package probe skipped."
+                    if not self.config.enable_terminal
+                    else "Terminal controller URL is not configured; baseline package probe skipped."
+                ),
+            }
+        report = {
+            "broker": {
+                "service": SERVER_NAME,
+                "version": SERVER_VERSION,
+                "allow_mutations": self.config.allow_mutations,
+                "enable_terminal": self.config.enable_terminal,
+                "lease": self.lease_status(),
+            },
+            "guest": {
+                "sudo": False,
+                "workspace_dir": self.config.workspace_dir,
+                "snapshot_name": self.config.snapshot_name,
+                "idle_reset_ttl_s": self.config.idle_reset_ttl_s,
+                "file_max_bytes": self.config.file_max_bytes,
+                "file_quota_bytes": self.config.file_quota_bytes,
+            },
+            "terminal": terminal_report,
+            "file_transfer": {
+                "enabled": terminal_enabled,
+                "upload_requires_mutations": True,
+            },
+            "baseline": baseline,
+        }
+        return [{"type": "text", "text": json.dumps(report, indent=2)}]
+
+    def _run_guest_file_helper(self, mode: str, *args: Any) -> dict[str, Any]:
+        self._require_terminal_enabled("desktop_file_transfer")
+        parts = ["python3", "-c", GUEST_FILE_HELPER_CODE, mode]
+        parts.extend(str(a) for a in args)
+        command = " ".join(shlex.quote(part) for part in parts)
+        res = self.client.request_json(
+            "terminal",
+            "POST",
+            "/command/execute",
+            json_body={"command": command, "timeout": 30},
+            timeout=45,
+        )
+        if not isinstance(res, dict):
+            raise BrokerError(
+                "upstream_invalid_response",
+                "terminal controller returned malformed file helper response",
+                502,
+            )
+        output = res.get("output")
+        payload: dict[str, Any] | None = None
+        if isinstance(output, str):
+            for line in reversed(output.strip().splitlines()):
+                try:
+                    candidate = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(candidate, dict):
+                    payload = candidate
+                    break
+        if payload is not None:
+            if payload.get("ok") is True and res.get("success") is True:
+                return payload
+            if payload.get("ok") is False:
+                code = str(payload.get("code") or "file_operation_failed")
+                message = str(payload.get("message") or "Guest file operation failed")
+                status = {
+                    "file_too_large": 413,
+                    "quota_exceeded": 413,
+                    "disk_full": 507,
+                    "file_exists": 409,
+                    "target_not_regular": 409,
+                    "upload_missing": 404,
+                    "file_not_found": 404,
+                    "workspace_missing": 404,
+                    "invalid_filename": 400,
+                    "invalid_content": 400,
+                    "content_mismatch": 409,
+                    "workspace_invalid": 500,
+                    "write_failed": 500,
+                }.get(code, 400)
+                details = {k: v for k, v in payload.items() if k not in {"ok", "code", "message"}}
+                raise BrokerError(code, message, status, details=details or None)
+        if not res.get("success"):
+            raise BrokerError(
+                "file_operation_failed",
+                str(res.get("error") or "Guest file operation failed"),
+                502,
+            )
+        raise BrokerError(
+            "upstream_invalid_response",
+            "terminal controller returned malformed file helper output",
+            502,
+        )
+
+    def _tool_file_upload(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        filename = str(args["filename"])
+        content_b64 = str(args["content_base64"])
+        raw = base64.b64decode(content_b64, validate=True)
+        if len(raw) > self.config.file_max_bytes:
+            raise BrokerError(
+                "file_too_large",
+                f"File exceeds configured maximum of {self.config.file_max_bytes} bytes",
+                413,
+            )
+        digest = hashlib.sha256(raw).hexdigest()
+        overwrite = bool(args.get("overwrite", False))
+        workspace = self.config.workspace_dir
+        temp_name = f".noca-upload-{uuid.uuid4().hex}.b64"
+        self._run_guest_file_helper(
+            "upload_preflight",
+            workspace,
+            filename,
+            len(raw),
+            self.config.file_max_bytes,
+            self.config.file_quota_bytes,
+            len(content_b64),
+            "1" if overwrite else "0",
+        )
+        try:
+            write_res = self.client.request_json(
+                "terminal",
+                "POST",
+                "/file/write",
+                json_body={
+                    "path": f"{workspace}/{temp_name}",
+                    "content": content_b64,
+                    "encoding": "utf-8",
+                },
+                timeout=45,
+            )
+            if not isinstance(write_res, dict) or write_res.get("success") is not True:
+                raise BrokerError(
+                    "write_failed",
+                    "terminal controller failed to stage upload payload",
+                    502,
+                )
+            final = self._run_guest_file_helper(
+                "upload_finalize",
+                workspace,
+                filename,
+                temp_name,
+                len(raw),
+                self.config.file_max_bytes,
+                self.config.file_quota_bytes,
+                digest,
+                "1" if overwrite else "0",
+            )
+        except BrokerError:
+            try:
+                self._run_guest_file_helper("cleanup_temp", workspace, temp_name)
+            except BrokerError:
+                pass
+            raise
+        result = {
+            "ok": True,
+            "filename": filename,
+            "bytes": len(raw),
+            "sha256": digest,
+            "replaced": bool(final.get("replaced")),
+            "workspace": workspace,
+            "used_bytes": final.get("used_bytes"),
+            "quota_bytes": self.config.file_quota_bytes,
+        }
+        return [{"type": "text", "text": json.dumps(result, indent=2)}]
+
+    def _tool_file_download(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        filename = str(args["filename"])
+        workspace = self.config.workspace_dir
+        res = self._run_guest_file_helper(
+            "download",
+            workspace,
+            filename,
+            self.config.file_max_bytes,
+        )
+        content_b64 = res.get("content_base64")
+        if not isinstance(content_b64, str):
+            raise BrokerError(
+                "upstream_invalid_response",
+                "guest file helper did not return content_base64",
+                502,
+            )
+        limit_b64 = ((self.config.file_max_bytes + 2) // 3) * 4 + 16
+        if len(content_b64) > limit_b64:
+            raise BrokerError("file_too_large", "Downloaded file exceeds configured maximum", 413)
+        try:
+            raw = base64.b64decode(content_b64, validate=True)
+        except Exception as exc:
+            raise BrokerError(
+                "upstream_invalid_response",
+                "guest file helper returned invalid base64",
+                502,
+            ) from exc
+        if len(raw) > self.config.file_max_bytes:
+            raise BrokerError("file_too_large", "Downloaded file exceeds configured maximum", 413)
+        digest = hashlib.sha256(raw).hexdigest()
+        if res.get("bytes") != len(raw) or res.get("sha256") != digest:
+            raise BrokerError(
+                "upstream_invalid_response",
+                "guest file helper returned inconsistent file metadata",
+                502,
+            )
+        result = {
+            "ok": True,
+            "filename": filename,
+            "bytes": len(raw),
+            "sha256": digest,
+            "workspace": workspace,
+            "content_base64": content_b64,
+        }
+        return [{"type": "text", "text": json.dumps(result, indent=2)}]
 
     def _tool_release(self, client_id: str) -> list[dict[str, Any]]:
         now = time.monotonic()

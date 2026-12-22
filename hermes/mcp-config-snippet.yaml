@@ -1,5 +1,5 @@
 # Add under `mcp_servers:` in a cell's Hermes config.yaml.
-# Verified against Hermes Agent v1.0.3 live behavior (10 tools discovered/registered)
+# Verified against Hermes Agent v1.0.3 live behavior (10 tools initially; now 13 with capabilities + file transfer)
 # and local Hermes source (`hermes_cli/mcp_config.py`, `tools/mcp_tool_common.py`,
 # `tools/mcp_tool_registration.py`, `tools/mcp_tool_handlers.py`).
 #
@@ -11,9 +11,9 @@
 # - Replace <DESKTOP_TAILNET_ADDRESS> with the host's tailnet IP or DNS name.
 # - `trust: untrusted` in Hermes v1.0.3 requires approval for non-read-only tool
 #   calls (by discovery-time readOnlyHint); tools annotated readOnlyHint=true run
-#   ungated. The broker marks desktop_health/list/screenshot/a11y_* read-only,
-#   desktop_browser/act/terminal_exec read-write. Pair with BROKER_ALLOW_MUTATIONS=0
-#   for autonomous or multi-user cells.
+#   ungated. The broker marks desktop_health/capabilities/list/screenshot/a11y_*/
+#   file_download read-only, and browser/act/terminal_exec/file_upload read-write.
+#   Pair with BROKER_ALLOW_MUTATIONS=0 for autonomous or multi-user cells.
 # - Multiple cells can share one VM through the broker's exclusive desktop lease
 #   (90s idle TTL, or explicit `desktop_release`); a second cell gets `lease_busy`
 #   until the first releases or its lease expires.
@@ -32,9 +32,11 @@ mcp_servers:
     # tools:
     #   include:
     #     - desktop_health
+    #     - desktop_capabilities
     #     - desktop_list_roots
     #     - desktop_list_windows
     #     - desktop_screenshot
     #     - desktop_a11y_snapshot
     #     - desktop_a11y_search
+    #     - desktop_file_download
     #     - desktop_release

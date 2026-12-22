@@ -73,6 +73,9 @@ authorization for other tools.
 | Guest-to-guest L2 isolation via `br_netfilter`/bridge family | **NOT BUILT** (v1 single VM) | Module includes a same-bridge drop rule, but bridge-family filtering requires host `br_netfilter` verification; deferred to v2 before adding a second VM on the same bridge |
 | Multi-user/group cell with dedicated VM and per-client VM routing | **NOT BUILT** | Documented v2 direction; v1 is one shared VM with lease/ownership for trusted cells |
 | Terminal controller enabled | **NOT BUILT** by default | `:8002` is omitted from UFW/supervisor unless explicitly enabled; terminal gate must remain closed |
+| `desktop_capabilities` probe fixed/allowlisted and lease-free; no arbitrary command or secret/path disclosure | **VERIFIED** (tests) | Capabilities tests check lease-free behavior, disabled-terminal fallback, and mocked allowlisted package probe |
+| Bounded workspace file transfer: safe basename, symlink/traversal rejection, quota/size limits, atomic writes, lease and mutation gates | **VERIFIED** (tests) / **OBSERVED** (reference guest) | Broker tests cover traversal, symlinks, quota, overwrite, lease exclusivity, gate order, and audit redaction; helper uses dir-fd/O_NOFOLLOW checks and atomic replace |
+| Shared workspace files remain readable across cells sharing `agentdesk`/Chrome with terminal enabled | **Residual accepted risk** | Lease/audit separation is not OS-level cell isolation; uploaded files are untrusted and wiped by idle snapshot reset |
 
 ## Important boundaries and assumptions
 

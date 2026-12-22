@@ -8,8 +8,11 @@ import http.client
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import shlex
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -44,6 +47,11 @@ class MockNocaHandler(BaseHTTPRequestHandler):
     tab_seq = 0
     browser_switch_calls = 0
     malformed_mode: str | None = None
+    terminal_commands: list[str] = []
+    file_writes: list[dict] = []
+    terminal_health_fail = False
+    terminal_probe_mode = "ok"
+    file_write_mode = "ok"
 
     def log_message(self, format: str, *args) -> None:
         del format, args
@@ -75,6 +83,9 @@ class MockNocaHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if path in {"/health/ready", "/health"}:
+            if path == "/health" and type(self).terminal_health_fail:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": {"code": "unavailable"}})
+                return
             self._send_json(HTTPStatus.OK, {"ok": True, "status": "ready"})
             return
         if path == "/accessibility/windows":
@@ -197,9 +208,80 @@ class MockNocaHandler(BaseHTTPRequestHandler):
             )
             return
         if path == "/command/execute":
+            cmd = str(body.get("command") or "")
+            type(self).terminal_commands.append(cmd)
+            if cmd.startswith("dpkg-query "):
+                if type(self).terminal_probe_mode == "fail":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "success": False,
+                            "output": "probe failed",
+                            "error": "simulated probe failure",
+                            "return_code": 1,
+                            "working_directory": "/home/agentdesk",
+                        },
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "success": True,
+                        "output": "tesseract-ocr\t5.3.4-1build5\nsqlite3\t3.45.1-1ubuntu2.12\npython3-fitz\t1.23.7+ds1-1ubuntu2\n",
+                        "error": None,
+                        "return_code": 0,
+                        "working_directory": "/home/agentdesk",
+                    },
+                )
+                return
+            timeout = int(body.get("timeout") or 30)
+            proc = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
             self._send_json(
                 HTTPStatus.OK,
-                {"success": True, "output": "ok-from-mock", "error": None, "return_code": 0, "working_directory": "/tmp"},
+                {
+                    "success": proc.returncode == 0,
+                    "output": proc.stdout.rstrip("\n"),
+                    "error": None if proc.returncode == 0 else (proc.stderr.strip() or f"Command exited with status {proc.returncode}"),
+                    "return_code": proc.returncode,
+                    "working_directory": "/tmp",
+                },
+            )
+            return
+        if path == "/file/write":
+            target = Path(str(body.get("path") or ""))
+            content = str(body.get("content") or "")
+            encoding = str(body.get("encoding") or "utf-8")
+            mode = type(self).file_write_mode
+            if mode in {"error", "partial_error"}:
+                if mode == "partial_error":
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(content.encode(encoding))
+                    type(self).file_writes.append({"path": str(target), "bytes": len(content), "encoding": encoding})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "success": False,
+                        "output": "",
+                        "error": "simulated write failure",
+                        "return_code": 1,
+                        "working_directory": str(target.parent),
+                    },
+                )
+                return
+            if mode == "mismatch":
+                content = "aGVsbG8="
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content.encode(encoding))
+            type(self).file_writes.append({"path": str(target), "bytes": len(content), "encoding": encoding})
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "success": True,
+                    "output": f"File written successfully: {target}",
+                    "error": None,
+                    "return_code": 0,
+                    "working_directory": str(target.parent),
+                },
             )
             return
         if path == "/accessibility/snapshot":
@@ -388,8 +470,14 @@ class BrokerEndToEndTest(unittest.TestCase):
         MockNocaHandler.malformed_mode = None
         MockNocaHandler.last_switch_target_id = ""
         MockNocaHandler.last_close_target_id = ""
+        MockNocaHandler.terminal_commands = []
+        MockNocaHandler.file_writes = []
+        MockNocaHandler.terminal_health_fail = False
+        MockNocaHandler.terminal_probe_mode = "ok"
+        MockNocaHandler.file_write_mode = "ok"
         self.tmpdir = tempfile.TemporaryDirectory()
         self.tmp = Path(self.tmpdir.name)
+        self.workspace = self.tmp / "workspace"
         self.ctrl_tok_file = self.tmp / "ctrl.token"
         self.ctrl_tok_file.write_text(MockNocaHandler.expected_token + "\n", encoding="utf-8")
         self.audit_file = self.tmp / "audit.jsonl"
@@ -438,6 +526,7 @@ class BrokerEndToEndTest(unittest.TestCase):
             "BROKER_ENABLE_TERMINAL": "1" if enable_terminal else "0",
             "BROKER_ALLOW_INSECURE_HTTP": "1",
             "BROKER_AUDIT_LOG": audit_path or str(self.audit_file),
+            "BROKER_WORKSPACE_DIR": str(self.workspace),
         }
         if lease_ttl_s is not None:
             env["BROKER_LEASE_TTL_S"] = lease_ttl_s
@@ -516,9 +605,15 @@ class BrokerEndToEndTest(unittest.TestCase):
 
         tools = self._mcp(port, "tools/list", token=self.client_token)["result"]["tools"]
         by_name = {t["name"]: t for t in tools}
-        self.assertEqual(len(tools), 10)
+        self.assertEqual(len(tools), 13)
         self.assertIn("desktop_release", by_name)
+        self.assertIn("desktop_capabilities", by_name)
+        self.assertIn("desktop_file_upload", by_name)
+        self.assertIn("desktop_file_download", by_name)
         self.assertTrue(by_name["desktop_screenshot"]["annotations"]["readOnlyHint"])
+        self.assertTrue(by_name["desktop_capabilities"]["annotations"]["readOnlyHint"])
+        self.assertTrue(by_name["desktop_file_download"]["annotations"]["readOnlyHint"])
+        self.assertFalse(by_name["desktop_file_upload"]["annotations"]["readOnlyHint"])
         self.assertFalse(by_name["desktop_act"]["annotations"]["readOnlyHint"])
         self.assertFalse(by_name["desktop_release"]["annotations"]["readOnlyHint"])
         self.assertTrue(by_name["desktop_release"]["annotations"]["idempotentHint"])
@@ -638,7 +733,393 @@ class BrokerEndToEndTest(unittest.TestCase):
         self.assertFalse(term["result"]["isError"])
         res = json.loads(term["result"]["content"][0]["text"])
         self.assertTrue(res["success"])
-        self.assertEqual(res["output"], "ok-from-mock")
+        self.assertEqual(res["output"], "hi")
+
+    def test_capabilities_probe_is_lease_free_and_file_tools_are_gated(self) -> None:
+        port_no_term = self._start_broker(allow_mutations=False, enable_terminal=False)
+        cap0 = self._text_payload(self._call_tool(port_no_term, self.client_token, "desktop_capabilities"))
+        self.assertFalse(cap0["guest"]["sudo"])
+        self.assertEqual(cap0["guest"]["snapshot_name"], "clean-base")
+        self.assertEqual(cap0["guest"]["idle_reset_ttl_s"], 1800)
+        self.assertFalse(cap0["terminal"]["enabled"])
+        self.assertFalse(cap0["baseline"]["probe_ok"])
+        self.assertEqual(cap0["baseline"]["error"]["code"], "terminal_disabled")
+        health = self._text_payload(self._call_tool(port_no_term, self.client_token, "desktop_health"))
+        self.assertIsNone(health["broker"]["lease"]["holder"])
+        up_off = self._call_tool(
+            port_no_term,
+            self.client_token,
+            "desktop_file_upload",
+            {"filename": "a.txt", "content_base64": base64.b64encode(b"x").decode()},
+        )
+        self.assertEqual(self._error_code(up_off), "terminal_disabled")
+
+        port_unconfigured = self._start_broker(
+            allow_mutations=False,
+            enable_terminal=True,
+            extra_env={"BROKER_TERMINAL_URL": ""},
+        )
+        cap_un = self._text_payload(
+            self._call_tool(port_unconfigured, self.client_token, "desktop_capabilities")
+        )
+        self.assertTrue(cap_un["terminal"]["flag_enabled"])
+        self.assertFalse(cap_un["terminal"]["configured"])
+        self.assertFalse(cap_un["terminal"]["enabled"])
+        self.assertFalse(cap_un["file_transfer"]["enabled"])
+        self.assertEqual(cap_un["baseline"]["error"]["code"], "terminal_not_configured")
+        term_un = self._call_tool(
+            port_unconfigured,
+            self.client_token,
+            "desktop_terminal_exec",
+            {"command": "id"},
+        )
+        self.assertEqual(self._error_code(term_un), "terminal_not_configured")
+
+        MockNocaHandler.terminal_health_fail = True
+        port_health_fail = self._start_broker(allow_mutations=False, enable_terminal=True)
+        cap_hf = self._text_payload(
+            self._call_tool(port_health_fail, self.client_token, "desktop_capabilities")
+        )
+        self.assertFalse(cap_hf["terminal"]["healthy"])
+        self.assertEqual(cap_hf["terminal"]["error"]["code"], "upstream_http_error")
+        MockNocaHandler.terminal_health_fail = False
+        MockNocaHandler.terminal_probe_mode = "fail"
+        port_probe_fail = self._start_broker(allow_mutations=False, enable_terminal=True)
+        cap_pf = self._text_payload(
+            self._call_tool(port_probe_fail, self.client_token, "desktop_capabilities")
+        )
+        self.assertTrue(cap_pf["terminal"]["healthy"])
+        self.assertFalse(cap_pf["baseline"]["probe_ok"])
+        self.assertEqual(cap_pf["baseline"]["error"]["code"], "probe_failed")
+        MockNocaHandler.terminal_probe_mode = "ok"
+
+        port = self._start_broker(allow_mutations=False, enable_terminal=True)
+        cap = self._text_payload(self._call_tool(port, self.client_token, "desktop_capabilities"))
+        self.assertTrue(cap["terminal"]["enabled"])
+        self.assertTrue(cap["terminal"]["healthy"])
+        self.assertTrue(cap["baseline"]["probe_ok"])
+        self.assertEqual(cap["baseline"]["packages"]["tesseract-ocr"], "5.3.4-1build5")
+        self.assertEqual(cap["baseline"]["packages"]["sqlite3"], "3.45.1-1ubuntu2.12")
+        self.assertEqual(cap["baseline"]["packages"]["python3-fitz"], "1.23.7+ds1-1ubuntu2")
+        self.assertFalse(cap["guest"]["sudo"])
+        health = self._text_payload(self._call_tool(port, self.client_token, "desktop_health"))
+        self.assertIsNone(health["broker"]["lease"]["holder"])
+        self.assertTrue(any(cmd.startswith("dpkg-query ") for cmd in MockNocaHandler.terminal_commands))
+        up = self._call_tool(
+            port,
+            self.client_token,
+            "desktop_file_upload",
+            {"filename": "a.txt", "content_base64": base64.b64encode(b"x").decode()},
+        )
+        self.assertEqual(self._error_code(up), "mutation_disabled")
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        (self.workspace / "preseed.txt").write_bytes(b"preseed")
+        down = self._text_payload(
+            self._call_tool(port, self.client_token, "desktop_file_download", {"filename": "preseed.txt"})
+        )
+        self.assertEqual(base64.b64decode(down["content_base64"]), b"preseed")
+
+    def test_file_upload_download_roundtrip_bounds_and_audit(self) -> None:
+        port = self._start_broker(
+            allow_mutations=True,
+            enable_terminal=True,
+            extra_env={"BROKER_FILE_MAX_BYTES": "1024", "BROKER_FILE_QUOTA_BYTES": "4096"},
+        )
+        bad_names = ["../evil.txt", "/etc/passwd", "sub/file.txt", ".hidden", "a b", "x" * 129]
+        for bad in bad_names:
+            result = self._call_tool(
+                port,
+                self.client_token,
+                "desktop_file_upload",
+                {"filename": bad, "content_base64": ""},
+            )
+            self.assertEqual(self._error_code(result), "invalid_request", bad)
+        invalid_b64 = self._call_tool(
+            port,
+            self.client_token,
+            "desktop_file_upload",
+            {"filename": "bad.txt", "content_base64": "!!!"},
+        )
+        self.assertEqual(self._error_code(invalid_b64), "invalid_request")
+        oversized = self._call_tool(
+            port,
+            self.client_token,
+            "desktop_file_upload",
+            {"filename": "big.bin", "content_base64": base64.b64encode(b"x" * 1025).decode()},
+        )
+        self.assertEqual(self._error_code(oversized), "file_too_large")
+        health = self._text_payload(self._call_tool(port, self.client_token, "desktop_health"))
+        self.assertIsNone(health["broker"]["lease"]["holder"])
+
+        data = b"hello\x00noca\n\xff"
+        b64 = base64.b64encode(data).decode("ascii")
+        up = self._text_payload(
+            self._call_tool(
+                port,
+                self.client_token,
+                "desktop_file_upload",
+                {"filename": "doc1.bin", "content_base64": b64},
+            )
+        )
+        self.assertEqual(up["bytes"], len(data))
+        self.assertEqual(up["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertFalse(up["replaced"])
+        self.assertEqual((self.workspace / "doc1.bin").read_bytes(), data)
+        self.assertEqual(len(MockNocaHandler.file_writes), 1)
+        self.assertEqual(MockNocaHandler.file_writes[0]["encoding"], "utf-8")
+        self.assertEqual(MockNocaHandler.file_writes[0]["bytes"], len(b64))
+        self.assertRegex(
+            MockNocaHandler.file_writes[0]["path"],
+            r"^" + str(self.workspace) + r"/\.noca-upload-[0-9a-f]{32}\.b64$",
+        )
+        command_text = "\n".join(MockNocaHandler.terminal_commands)
+        self.assertNotIn(b64, command_text)
+        self.assertNotIn("hello", command_text)
+        audit_text = self.audit_file.read_text(encoding="utf-8")
+        self.assertNotIn(b64, audit_text)
+        self.assertNotIn("hello", audit_text)
+        last_audit = json.loads(audit_text.splitlines()[-1])
+        self.assertEqual(last_audit["direction"], "upload")
+        self.assertEqual(last_audit["filename"], "doc1.bin")
+        self.assertEqual(last_audit["bytes"], len(data))
+        self.assertEqual(last_audit["sha256"], hashlib.sha256(data).hexdigest())
+
+        down = self._text_payload(
+            self._call_tool(port, self.client_token, "desktop_file_download", {"filename": "doc1.bin"})
+        )
+        self.assertEqual(base64.b64decode(down["content_base64"]), data)
+        self.assertEqual(down["bytes"], len(data))
+        self.assertEqual(down["sha256"], hashlib.sha256(data).hexdigest())
+        audit_text = self.audit_file.read_text(encoding="utf-8")
+        self.assertNotIn(b64, audit_text)
+        self.assertNotIn("hello", audit_text)
+        self.assertNotIn("content_base64", audit_text)
+        last_audit = json.loads(audit_text.splitlines()[-1])
+        self.assertEqual(last_audit["direction"], "download")
+        self.assertEqual(last_audit["filename"], "doc1.bin")
+        self.assertEqual(last_audit["bytes"], len(data))
+        self.assertEqual(last_audit["sha256"], hashlib.sha256(data).hexdigest())
+
+        exists = self._call_tool(
+            port,
+            self.client_token,
+            "desktop_file_upload",
+            {"filename": "doc1.bin", "content_base64": base64.b64encode(b"x").decode()},
+        )
+        self.assertEqual(self._error_code(exists), "file_exists")
+        replaced = self._text_payload(
+            self._call_tool(
+                port,
+                self.client_token,
+                "desktop_file_upload",
+                {"filename": "doc1.bin", "content_base64": base64.b64encode(b"x").decode(), "overwrite": True},
+            )
+        )
+        self.assertTrue(replaced["replaced"])
+        self.assertEqual((self.workspace / "doc1.bin").read_bytes(), b"x")
+        missing = self._call_tool(port, self.client_token, "desktop_file_download", {"filename": "nope.txt"})
+        self.assertEqual(self._error_code(missing), "file_not_found")
+
+    def test_file_upload_rejects_symlinks_quota_and_workspace_escape(self) -> None:
+        port = self._start_broker(
+            allow_mutations=True,
+            enable_terminal=True,
+            extra_env={"BROKER_FILE_MAX_BYTES": "10", "BROKER_FILE_QUOTA_BYTES": "12"},
+        )
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        outside = self.tmp / "outside.txt"
+        outside.write_bytes(b"secret-outside")
+        os.symlink(outside, self.workspace / "link.txt")
+        symlink_upload = self._call_tool(
+            port,
+            self.client_token,
+            "desktop_file_upload",
+            {"filename": "link.txt", "content_base64": base64.b64encode(b"x").decode(), "overwrite": True},
+        )
+        self.assertEqual(self._error_code(symlink_upload), "target_not_regular")
+        self.assertEqual(outside.read_bytes(), b"secret-outside")
+        symlink_download = self._call_tool(
+            port, self.client_token, "desktop_file_download", {"filename": "link.txt"}
+        )
+        self.assertEqual(self._error_code(symlink_download), "not_regular_file")
+        directory_target = self.workspace / "adir"
+        directory_target.mkdir()
+        dir_upload = self._call_tool(
+            port,
+            self.client_token,
+            "desktop_file_upload",
+            {"filename": "adir", "content_base64": base64.b64encode(b"x").decode(), "overwrite": True},
+        )
+        self.assertEqual(self._error_code(dir_upload), "target_not_regular")
+        dir_download = self._call_tool(
+            port, self.client_token, "desktop_file_download", {"filename": "adir"}
+        )
+        self.assertEqual(self._error_code(dir_download), "not_regular_file")
+        large_file = self.workspace / "large.bin"
+        large_file.write_bytes(b"x" * 11)
+        large_download = self._call_tool(
+            port, self.client_token, "desktop_file_download", {"filename": "large.bin"}
+        )
+        self.assertEqual(self._error_code(large_download), "file_too_large")
+        large_file.unlink()
+
+        (self.workspace / "seed.txt").write_bytes(b"12345678")
+        quota = self._call_tool(
+            port,
+            self.client_token,
+            "desktop_file_upload",
+            {"filename": "new.txt", "content_base64": base64.b64encode(b"12345").decode()},
+        )
+        self.assertEqual(self._error_code(quota), "quota_exceeded")
+        self.assertFalse((self.workspace / "new.txt").exists())
+        stale = self.workspace / (".noca-upload-" + "a" * 32 + ".b64")
+        stale.write_bytes(b"x" * 100)
+        old = time.time() - 1000
+        os.utime(stale, (old, old))
+        small = self._text_payload(
+            self._call_tool(
+                port,
+                self.client_token,
+                "desktop_file_upload",
+                {"filename": "small.txt", "content_base64": base64.b64encode(b"x").decode()},
+            )
+        )
+        self.assertEqual(small["bytes"], 1)
+        self.assertFalse(stale.exists())
+        self.assertEqual((self.workspace / "small.txt").read_bytes(), b"x")
+
+        missing_workspace = self.tmp / "missing-workspace"
+        port_missing = self._start_broker(
+            allow_mutations=True,
+            enable_terminal=True,
+            extra_env={"BROKER_WORKSPACE_DIR": str(missing_workspace)},
+        )
+        missing_download = self._call_tool(
+            port_missing, self.client_token, "desktop_file_download", {"filename": "missing.txt"}
+        )
+        self.assertEqual(self._error_code(missing_download), "workspace_missing")
+        self.assertFalse(missing_workspace.exists())
+
+        outside_dir = self.tmp / "outside-dir"
+        outside_dir.mkdir()
+        workspace_link = self.tmp / "workspace-link"
+        os.symlink(outside_dir, workspace_link)
+        port2 = self._start_broker(
+            allow_mutations=True,
+            enable_terminal=True,
+            extra_env={"BROKER_WORKSPACE_DIR": str(workspace_link)},
+        )
+        escaped = self._call_tool(
+            port2,
+            self.client_token,
+            "desktop_file_upload",
+            {"filename": "escape.txt", "content_base64": base64.b64encode(b"x").decode()},
+        )
+        self.assertEqual(self._error_code(escaped), "workspace_invalid")
+        self.assertEqual(list(outside_dir.iterdir()), [])
+
+    def test_file_upload_staging_failures_cleanup(self) -> None:
+        port = self._start_broker(allow_mutations=True, enable_terminal=True)
+        helper_modes: list[str] = []
+
+        def record_modes() -> list[str]:
+            modes: list[str] = []
+            for cmd in MockNocaHandler.terminal_commands:
+                if not cmd.startswith("python3 -c "):
+                    continue
+                words = shlex.split(cmd)
+                if len(words) >= 4:
+                    modes.append(words[3])
+            return modes
+
+        MockNocaHandler.file_write_mode = "error"
+        failed = self._call_tool(
+            port,
+            self.client_token,
+            "desktop_file_upload",
+            {"filename": "never.txt", "content_base64": base64.b64encode(b"x").decode()},
+        )
+        self.assertEqual(self._error_code(failed), "write_failed")
+        self.assertFalse((self.workspace / "never.txt").exists())
+        self.assertEqual(list(self.workspace.glob(".noca-upload-*")), [])
+        MockNocaHandler.file_write_mode = "partial_error"
+        partial = self._call_tool(
+            port,
+            self.client_token,
+            "desktop_file_upload",
+            {"filename": "partial.txt", "content_base64": base64.b64encode(b"x").decode()},
+        )
+        self.assertEqual(self._error_code(partial), "write_failed")
+        self.assertFalse((self.workspace / "partial.txt").exists())
+        self.assertEqual(list(self.workspace.glob(".noca-upload-*")), [])
+        helper_modes = record_modes()
+        self.assertIn("cleanup_temp", helper_modes)
+        MockNocaHandler.file_write_mode = "mismatch"
+        mismatch = self._call_tool(
+            port,
+            self.client_token,
+            "desktop_file_upload",
+            {"filename": "wrong.txt", "content_base64": base64.b64encode(b"x").decode()},
+        )
+        self.assertEqual(self._error_code(mismatch), "content_mismatch")
+        self.assertFalse((self.workspace / "wrong.txt").exists())
+        self.assertEqual(list(self.workspace.glob(".noca-upload-*")), [])
+        MockNocaHandler.file_write_mode = "ok"
+
+    def test_broker_config_validation(self) -> None:
+        base_env = {
+            "BROKER_COMPUTER_URL": "http://127.0.0.1:8000",
+            "BROKER_ALLOW_INSECURE_HTTP": "1",
+            "BROKER_ALLOWED_CLIENT_HASHES": f"alpha:{self.client_hash}",
+            "BROKER_AUDIT_LOG": str(self.tmp / "config-audit.jsonl"),
+        }
+        normalized = broker_server.BrokerConfig.from_env({**base_env, "BROKER_WORKSPACE_DIR": "//home//agentdesk//work//"})
+        self.assertEqual(normalized.workspace_dir, "/home/agentdesk/work")
+        invalid_cases = [
+            {"BROKER_WORKSPACE_DIR": "relative/work"},
+            {"BROKER_WORKSPACE_DIR": "/"},
+            {"BROKER_WORKSPACE_DIR": "//"},
+            {"BROKER_WORKSPACE_DIR": "/."},
+            {"BROKER_WORKSPACE_DIR": "/.."},
+            {"BROKER_WORKSPACE_DIR": "/home/../etc"},
+            {"BROKER_WORKSPACE_DIR": "/home/./work"},
+            {"BROKER_FILE_MAX_BYTES": "0"},
+            {"BROKER_FILE_MAX_BYTES": str(broker_server.MAX_FILE_BYTES_LIMIT + 1)},
+            {"BROKER_FILE_MAX_BYTES": "100", "BROKER_FILE_QUOTA_BYTES": "50"},
+            {"BROKER_FILE_MAX_BYTES": "not-an-int"},
+            {"BROKER_FILE_QUOTA_BYTES": "0"},
+            {"BROKER_IDLE_RESET_TTL_S": "-1"},
+            {"BROKER_SNAPSHOT_NAME": "   "},
+        ]
+        for override in invalid_cases:
+            with self.assertRaises(ValueError, msg=str(override)):
+                broker_server.BrokerConfig.from_env({**base_env, **override})
+
+    def test_file_transfer_is_lease_gated(self) -> None:
+        port = self._start_broker(
+            allow_mutations=True,
+            enable_terminal=True,
+            client_hashes=self.both_hashes,
+        )
+        up = self._text_payload(
+            self._call_tool(
+                port,
+                self.client_token,
+                "desktop_file_upload",
+                {"filename": "lease.txt", "content_base64": base64.b64encode(b"lease").decode()},
+            )
+        )
+        self.assertEqual(up["bytes"], 5)
+        busy = self._call_tool(
+            port, self.beta_token, "desktop_file_download", {"filename": "lease.txt"}
+        )
+        self.assertEqual(self._error_code(busy), "lease_busy")
+        release = self._call_tool(port, self.client_token, "desktop_release")
+        self.assertFalse(release["isError"])
+        down = self._text_payload(
+            self._call_tool(port, self.beta_token, "desktop_file_download", {"filename": "lease.txt"})
+        )
+        self.assertEqual(base64.b64decode(down["content_base64"]), b"lease")
 
     def test_blocks_upstream_redirect_ssrf_and_credential_forwarding(self) -> None:
         victim_hits: list[bool] = []
@@ -744,8 +1225,8 @@ class BrokerEndToEndTest(unittest.TestCase):
             {
                 "CREDENTIALS_DIRECTORY": str(creds),
                 "BROKER_ALLOWED_CLIENT_HASHES": f"alpha:{self.client_hash}",
-                "BROKER_COMPUTER_URL": "https://guest-vm.example.test:8000",
-                "BROKER_BROWSER_URL": "https://guest-vm.example.test:8001",
+                "BROKER_COMPUTER_URL": "https://192.168.123.50:8000",
+                "BROKER_BROWSER_URL": "https://192.168.123.50:8001",
             }
         )
         self.assertEqual(cfg.ca_file, str(creds / "ca.pem"))

@@ -21,7 +21,7 @@ a disposable KVM guest.
 1. **Disposable VM:** Ubuntu 24.04 + Xfce X11 + NOCA v0.0.1 standalone
    controllers + native Chrome, behind a dedicated libvirt bridge and nftables
    isolation rules. A `clean-base` snapshot restores the desktop in seconds.
-2. **Narrow broker:** an unprivileged host MCP broker exposes ten tools. Cells
+2. **Narrow broker:** an unprivileged host MCP broker exposes thirteen tools, including lease-free capabilities discovery and bounded workspace file transfer. Cells
    talk only to `:18782/mcp`; they never see guest TLS keys, controller tokens,
    SSH, or VNC credentials.
 3. **Lease + epoch:** every screen-touching call takes/renews an exclusive 90s

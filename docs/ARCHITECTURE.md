@@ -24,18 +24,47 @@ returns to that point for disposable tasks.
 ### 2. Host MCP broker
 
 `broker/server.py` is a Python 3 standard-library MCP server over Streamable
-HTTP. It exposes ten tools:
+HTTP. It exposes thirteen tools:
 
-- `desktop_health`, `desktop_release`
+- `desktop_health`, `desktop_capabilities`, `desktop_release`
 - `desktop_list_roots`, `desktop_list_windows`, `desktop_screenshot`,
   `desktop_a11y_snapshot`, `desktop_a11y_search`
 - `desktop_act`, `desktop_browser`, `desktop_terminal_exec`
+- `desktop_file_upload`, `desktop_file_download`
 
 The broker holds the guest CA and controller bearer tokens through systemd
 `LoadCredential=` files and does not expose them to clients. It rejects
 upstream redirects, blocks token forwarding, validates inputs, and writes one
 JSONL audit record per call (client id, tool, outcome/error code, browser
-operation, never tokens or typed text).
+operation, filename/direction/size/sha256 for file transfers, never tokens,
+typed text, or file contents).
+
+`desktop_capabilities` is lease-free and read-only: it reports broker gates,
+configured snapshot name/idle-reset TTL, workspace/limits, terminal health, and
+a fixed allowlist of installed package versions. It accepts no client input and
+executes no arbitrary command.
+
+#### Bounded workspace file transfer
+
+`desktop_file_upload` and `desktop_file_download` operate only inside the
+disposable guest workspace (`/home/agentdesk/work`; configurable on the host)
+through an embedded guest-side Python helper run via the NOCA terminal
+controller. Both tools are lease-gated and require
+`BROKER_ENABLE_TERMINAL=1`; uploads also require `BROKER_ALLOW_MUTATIONS=1`.
+
+- filenames are safe basenames (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`), never
+  paths; traversal, absolute paths, hidden dotfiles, and separators are
+  rejected before any guest call;
+- content is transferred as base64, bounded by `BROKER_FILE_MAX_BYTES`
+  (default 2 MiB raw) and a workspace quota (`BROKER_FILE_QUOTA_BYTES`, default
+  64 MiB); quota and free-space checks run before the final write;
+- the guest helper opens the workspace and target with `O_NOFOLLOW`/dir-fd
+  checks, rejects symlinks and non-regular files, rejects overwrite unless
+  `overwrite=true`, writes a new `0600` temp file, `fsync`s, and atomically
+  replaces the target;
+- uploaded content is untrusted input and is wiped by the next idle snapshot
+  reset; shared workspace files are not a confidentiality boundary between
+  cells that share `agentdesk`.
 
 #### Exclusive desktop lease
 
@@ -45,7 +74,8 @@ Every screen-touching call must hold the desktop lease:
 - active calls increment an in-flight counter, so a lease never expires while a
   call is in progress;
 - `desktop_release` ends the lease early;
-- `desktop_health` and `desktop_release` do not acquire the lease.
+- `desktop_health`, `desktop_capabilities`, and `desktop_release` do not
+  acquire the lease.
 
 A competing client receives a structured `lease_busy` error with the current
 holder and `retry_after_s`; no request is dispatched to NOCA.
@@ -66,10 +96,12 @@ on malformed upstream responses.
 
 #### Policy gates
 
-- `BROKER_ALLOW_MUTATIONS=0` (default): read-only tools work; `desktop_act` and
-  mutating browser operations return `mutation_disabled`.
-- `BROKER_ENABLE_TERMINAL=0` (default): `desktop_terminal_exec` returns
-  `terminal_disabled` regardless of the mutation flag.
+- `BROKER_ALLOW_MUTATIONS=0` (default): read-only tools work; `desktop_act`,
+  mutating browser operations, and `desktop_file_upload` return
+  `mutation_disabled`.
+- `BROKER_ENABLE_TERMINAL=0` (default): `desktop_terminal_exec` and the
+  terminal-backed file tools return `terminal_disabled` regardless of the
+  mutation flag.
 - The terminal controller port is also omitted from the guest UFW rules and
   controller supervisor unless explicitly enabled.
 

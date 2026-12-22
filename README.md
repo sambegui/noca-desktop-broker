@@ -9,7 +9,8 @@ The repository contains:
 - a host-side **Streamable HTTP MCP broker** in Python 3 (standard library only),
   with an exclusive desktop lease, lease-epoch ownership of observations and
   browser sessions/tabs, per-client SHA-256 bearer tokens, mutation/terminal
-  gates, and a structured audit log;
+  gates, lease-free `desktop_capabilities`, bounded workspace file
+  upload/download, and a structured audit log;
 - **guest provisioning and hardening scripts** for a disposable Ubuntu 24.04
   X11 (Xfce) KVM VM running NOCA's standalone HTTPS controllers;
 - **NixOS, libvirt/nftables and Hyprland reference examples** for isolating the

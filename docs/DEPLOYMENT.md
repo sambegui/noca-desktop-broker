@@ -111,7 +111,7 @@ never a literal secret in `.env` or `config.yaml`.
 - Install `hermes/noca-desktop-SKILL.md` into the cell's skills directory.
 - Restart only the affected cell gateway, confirm the unit is active and one
   gateway process is running, and run the cell's MCP test
-  (`hermes mcp test noca_desktop` in Hermes) to confirm all 10 tools.
+  (`hermes mcp test noca_desktop` in Hermes) to confirm all 13 tools.
 - Verify direct access from inside the cell to guest controller ports and the
   guest IP is blocked; only the broker health endpoint should answer.
 
