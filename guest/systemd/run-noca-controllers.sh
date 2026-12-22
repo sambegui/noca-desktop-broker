@@ -60,5 +60,18 @@ cleanup() {
   kill $PIDS 2>/dev/null || true
   wait 2>/dev/null || true
 }
-trap cleanup TERM INT EXIT
+trap 'exit 0' TERM INT
+trap cleanup EXIT
+
+# Any managed child exiting (including browser_controller after the shared
+# Chrome window is closed) must take the whole stack down with a non-zero
+# status so systemd Restart=on-failure relaunches Chrome and both controllers.
+# Previously `wait -n` returned the child's exit code (0 on a graceful browser
+# controller shutdown), leaving the unit inactive with both controllers down.
+set +e
 wait -n
+rc=$?
+set -e
+printf '%s noca-controllers: child exited (rc=%s); exiting non-zero for systemd restart\n' \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$rc" >>logs/supervisor.log 2>&1 || true
+exit 1
